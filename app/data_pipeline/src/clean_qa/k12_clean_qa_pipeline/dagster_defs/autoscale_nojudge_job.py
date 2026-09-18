@@ -51,14 +51,13 @@ SCHEMA = {
     "output_bucket": Field(str, default_value="k12-cleaned-corpus"),
     "output_root": Field(
         str,
-        default_value=(
-            "stage2/training-jsonl-collection-nojudge-autoscale-v1/runs"
-        ),
+        default_value="stage2/npu-smoke/autoscale-nojudge",
     ),
     "mineru_batch_size": Field(int, default_value=4),
     "inference_slots": Field(int, default_value=4),
     "queue_size": Field(int, default_value=8),
-    "qa_max_pods": Field(int, default_value=3),
+    "mineru_max_workers": Field(int, default_value=2),
+    "qa_max_pods": Field(int, default_value=6),
     "qa_actors_per_pod": Field(int, default_value=2),
     "generation_max_inflight_per_actor": Field(int, default_value=8),
     "block_inflight": Field(int, default_value=8),
@@ -66,6 +65,7 @@ SCHEMA = {
     "max_blocks_per_document": Field(int, default_value=0),
     "qwen_model": Field(str, default_value="qwen3.6-35b-a3b"),
     "resume": Field(bool, default_value=True),
+    "reuse_stage1_prefix": Field(str, default_value=""),
 }
 
 
@@ -88,8 +88,8 @@ def prepare_autoscale_nojudge_run(context) -> dict:
         raise ValueError("the reviewed formal smoke requires exactly 10 books")
     if config["mineru_batch_size"] != 4:
         raise ValueError("mineru_batch_size must be 4")
-    if config["qa_max_pods"] > 3:
-        raise ValueError("QA pod limit must not exceed 3")
+    if not (1 <= config["mineru_max_workers"] <= 2 and 1 <= config["qa_max_pods"] <= 6):
+        raise ValueError("Worker caps must be MinerU<=2 and Qwen<=6")
     run_key = context.run_id[:12]
     run_root = f"{config['output_root'].rstrip('/')}/{run_key}"
     state = {
@@ -97,8 +97,8 @@ def prepare_autoscale_nojudge_run(context) -> dict:
         "run_key": run_key,
         "run_root": run_root,
         "manifest_key": f"{run_root}/manifests/source.json",
-        "mineru_prefix": f"autoscale-nojudge/{run_key}/mineru",
-        "stage1_prefix": f"{run_root}/stage1",
+        "mineru_prefix": f"npu-smoke/autoscale-nojudge/{run_key}",
+        "stage1_prefix": config["reuse_stage1_prefix"].rstrip("/") or f"{run_root}/stage1",
         "stage2_prefix": f"{run_root}/stage2",
         "ray_job_id": f"k12-autoscale-nojudge-{run_key}",
     }
@@ -118,13 +118,16 @@ def prepare_autoscale_nojudge_run(context) -> dict:
 @op(ins={"state": In(dict)}, out=Out(dict))
 def audit_npu_and_worker_groups(context, state: dict) -> dict:
     audit = {
-        "ray_cluster": "raycluster-k12-autoscale-nojudge",
-        "mineru_physical_devices": [14, 15],
-        "qa_physical_device_pairs": [[8, 9], [10, 11], [12, 13]],
+        "ray_dashboard": AUTOSCALE_DASHBOARD,
+        "mineru_max_workers": state["mineru_max_workers"],
+        "qwen_max_workers": state["qa_max_pods"],
+        "devices_per_worker": 2,
+        "combined_device_cap": 16,
         "qa_tensor_parallel_size": 1,
         "qa_actors_per_pod": 2,
         "worker_group_min_replicas": 0,
-        "exact_device_binding": "Ascend Device Plugin annotation + resource limit",
+        "exact_device_binding": "Volcano allocation -> npu-smi verified runtime mapping",
+        "lifecycle_backend": "leased Deployment controller; not KubeRay in-tree autoscaler",
         "judge_enabled": False,
     }
     context.add_output_metadata({"audit": MetadataValue.json(audit)})
@@ -173,7 +176,7 @@ def inventory_source_documents(context, state: dict) -> dict:
         )
     ]
     context.resources.s3.write_json(
-        state["mineru_bucket"],
+        state["output_bucket"],
         state["manifest_key"],
         {
             "created_by_job": True,
@@ -187,7 +190,7 @@ def inventory_source_documents(context, state: dict) -> dict:
             "document_count": len(documents),
             "daft_rows": len(documents),
             "manifest": MetadataValue.path(
-                f"s3://{state['mineru_bucket']}/{state['manifest_key']}"
+                f"s3://{state['output_bucket']}/{state['manifest_key']}"
             ),
         }
     )
@@ -200,7 +203,7 @@ def entrypoint(state: dict) -> str:
         "-m",
         "clean_qa.k12_clean_qa_pipeline.autoscale_nojudge.driver",
         "--manifest-bucket",
-        state["mineru_bucket"],
+        state["output_bucket"],
         "--manifest-key",
         state["manifest_key"],
         "--input-bucket",
@@ -225,6 +228,8 @@ def entrypoint(state: dict) -> str:
         str(state["queue_size"]),
         "--qa-max-pods",
         str(state["qa_max_pods"]),
+        "--mineru-max-workers",
+        str(state["mineru_max_workers"]),
         "--qa-actors-per-pod",
         str(state["qa_actors_per_pod"]),
         "--generation-max-inflight-per-actor",
@@ -240,6 +245,8 @@ def entrypoint(state: dict) -> str:
     ]
     if state["resume"]:
         parts.append("--resume")
+    if state.get("reuse_stage1_prefix"):
+        parts.append("--reuse-stage1")
     return " ".join(shlex.quote(value) for value in parts)
 
 
@@ -257,6 +264,10 @@ def submit_ray_pipeline_job(context, state: dict) -> dict:
             "PYTHONPATH": f".:{PIPELINE_WORKING_DIR}",
             "NO_PROXY": PIPELINE_NO_PROXY,
             "no_proxy": PIPELINE_NO_PROXY,
+            "QWEN_NAMESPACE": os.environ.get("QWEN_NAMESPACE", "k12"),
+            "K12_WORKER_DEPLOYMENT_PREFIX": os.environ.get(
+                "K12_WORKER_DEPLOYMENT_PREFIX", "k12-platform-cpu-k12-clean-qa-pipeline"
+            ),
         },
     )
     context.add_output_metadata(
@@ -327,7 +338,7 @@ def _progress(context, state: dict) -> dict:
 
 def _check_ray_running(context, state: dict, waiting_for: str) -> None:
     status = context.resources.ray_jobs.status(state["ray_job_id"])
-    if status in {JobStatus.FAILED, JobStatus.STOPPED}:
+    if status in {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.STOPPED}:
         raise RuntimeError(
             f"Ray job became {status} while waiting for {waiting_for}: "
             f"{context.resources.ray_jobs.logs(state['ray_job_id'])[-12000:]}"
@@ -365,6 +376,9 @@ def _wait_for_event(
     required_resource_keys={"s3", "ray_jobs"},
 )
 def mineru_worker_pod_ready(context, state: dict) -> dict:
+    if state.get("reuse_stage1_prefix"):
+        context.add_output_metadata({"lifecycle": "reused_input", "source_prefix": state["stage1_prefix"]})
+        return state
     event = _wait_for_event(
         context,
         state,
@@ -548,6 +562,7 @@ def book_mineru(context, book: dict) -> dict:
     context.add_output_metadata(
         {
             "book_id": book["document_id"],
+            "reused_input": details.get("reused", False),
             "pod_name": details.get("pod_name", "unknown"),
             "serve_id": details.get("serve_id", "unknown"),
             "actor_id": details.get("actor_id", "unknown"),
@@ -767,7 +782,7 @@ def _qa_pod_gate(worker_group: str):
                 JobStatus.STOPPED,
             }:
                 context.log.info(
-                    "QA worker group %s was not requested; downstream "
+                    "QA worker group %s did not reach ready before Ray ended; downstream "
                     "lifecycle "
                     "nodes will be skipped",
                     worker_group,
@@ -1093,10 +1108,9 @@ mineru_serve_a_books = _fan_out_mineru_books("A")
 mineru_serve_b_books = _fan_out_mineru_books("B")
 
 QA_GROUPS = {
-    "qa-8-9": (8, 9),
-    "qa-10-11": (10, 11),
-    "qa-12-13": (12, 13),
+    f"qa-pod-{index}": (0, 1) for index in range(6)
 }
+qa_pod_gate_ops = {group: _qa_pod_gate(group) for group in QA_GROUPS}
 qa_serve_ready_ops = {
     (worker_group, chip_id): _qa_serve_ready(worker_group, chip_id)
     for worker_group, chips in QA_GROUPS.items()
@@ -1120,8 +1134,7 @@ qwen_book_assignment_ops = {
 
 @op(
     ins={
-        "service_a_books": In(list),
-        "service_b_books": In(list),
+        "books": In(list),
         "state": In(dict),
     },
     out=Out(dict),
@@ -1129,11 +1142,9 @@ qwen_book_assignment_ops = {
 )
 def merge_observed_books(
     context,
-    service_a_books: list[dict],
-    service_b_books: list[dict],
+    books: list[dict],
     state: dict,
 ) -> dict:
-    books = service_a_books + service_b_books
     status = context.resources.ray_jobs.wait(
         state["ray_job_id"], timeout_seconds=12 * 3600
     )
@@ -1227,41 +1238,17 @@ def k12_e2e_autoscale_nojudge_job():
     state = submit_ray_pipeline_job(state)
 
     mineru_pod = mineru_worker_pod_ready(state)
-    serve_a = mineru_serve_a_ready(mineru_pod)
-    serve_b = mineru_serve_b_ready(mineru_pod)
-
-    books_a = mineru_serve_a_books(serve_a)
-    parsed_a = books_a.map(book_mineru.alias("mineru_a_book"))
-    cleaned_a = parsed_a.map(book_cleaning.alias("cleaning_a_book"))
-    generated_a = cleaned_a.map(book_qa_mcq.alias("qa_mcq_a_book"))
-    validated_a = generated_a.map(
-        book_schema_validate.alias("schema_validate_a_book")
-    )
-    written_a = validated_a.map(
-        book_minio_write.alias("minio_write_a_book")
-    )
-
-    books_b = mineru_serve_b_books(serve_b)
-    parsed_b = books_b.map(book_mineru.alias("mineru_b_book"))
-    cleaned_b = parsed_b.map(book_cleaning.alias("cleaning_b_book"))
-    generated_b = cleaned_b.map(book_qa_mcq.alias("qa_mcq_b_book"))
-    validated_b = generated_b.map(
-        book_schema_validate.alias("schema_validate_b_book")
-    )
-    written_b = validated_b.map(
-        book_minio_write.alias("minio_write_b_book")
-    )
-    summary = merge_observed_books(
-        written_a.collect(),
-        written_b.collect(),
-        state,
-    )
+    books = fan_out_autoscale_books(mineru_pod)
+    parsed = books.map(book_mineru)
+    cleaned = parsed.map(book_cleaning)
+    generated = cleaned.map(book_qa_mcq)
+    validated = generated.map(book_schema_validate)
+    written = validated.map(book_minio_write)
+    summary = merge_observed_books(written.collect(), state)
 
     first_cleaned = first_cleaning_output_ready(state)
     qa_pods = {
-        "qa-8-9": qa_8_9_worker_pod_ready(first_cleaned),
-        "qa-10-11": qa_10_11_worker_pod_ready(first_cleaned),
-        "qa-12-13": qa_12_13_worker_pod_ready(first_cleaned),
+        group: qa_pod_gate_ops[group](first_cleaned) for group in QA_GROUPS
     }
     for worker_group, chips in QA_GROUPS.items():
         for chip_id in chips:

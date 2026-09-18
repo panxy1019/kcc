@@ -1,0 +1,8 @@
+ops:
+  k12__textbook_statistics:
+    config:
+      input_bucket: k12-cleaned-corpus
+      input_prefix: stage1/platform-smoke/cpu-reusable-run-20260914T071348Z
+      output_bucket: k12-cleaned-corpus
+      output_prefix: stage1/platform-smoke/asset-demos/textbook-statistics-v1
+      max_documents: 10

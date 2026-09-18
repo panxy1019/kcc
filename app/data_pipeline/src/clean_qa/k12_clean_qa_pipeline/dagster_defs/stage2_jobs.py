@@ -573,6 +573,7 @@ def submit_ray_stage2_job(context, state: dict) -> dict:
                 "NO_PROXY": PIPELINE_NO_PROXY,
                 "no_proxy": PIPELINE_NO_PROXY,
             },
+            entrypoint_resources={"qa_vllm_npu": 1},
         )
     context.add_output_metadata(
         {
@@ -657,7 +658,7 @@ def stage2_demo_graph():
 @job(
     resource_defs={"s3": S3Resource(), "ray_jobs": RayJobResource()},
     config=stage2_default_config(False),
-    executor_def=multiprocess_executor.configured({"max_concurrent": 10}),
+    executor_def=multiprocess_executor.configured({"max_concurrent": 2}),
 )
 def qajobstage2_10():
     stage2_demo_graph()

@@ -93,11 +93,14 @@ ray:
       kubernetes.io/arch: amd64
     affinity: {}
     tolerations: []
+    lifecycleEnv: true
     service:
       dashboardPort: 8265
       clientPort: 10001
   cpuWorker:
     enabled: true
+    command: []
+    args: []
     groupName: cpu-data-worker
     replicas: 1
     minReplicas: 1
@@ -138,6 +141,12 @@ models:
     existingClaim: ""
     subPath: ""
     mountPath: /models/Qwen3.6-35B-A3B-w8a8
+
+workerLifecycle:
+  enabled: false
+  independentWorkers: false
+  schedulerName: volcano
+  memoryReserve: 64Gi
 
 mineru:
   enabled: true
@@ -254,6 +263,7 @@ qwen:
     type: ClusterIP
   runtime:
     maxModelLen: 32768
+    guardEmbeddingCopy: false
     maxNumSeqs: 8
     maxNumBatchedTokens: 4096
     gpuMemoryUtilization: 0.85

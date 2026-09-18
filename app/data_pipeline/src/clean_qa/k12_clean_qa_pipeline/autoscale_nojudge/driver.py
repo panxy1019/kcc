@@ -3,8 +3,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +22,13 @@ from clean_qa.k12_clean_qa_pipeline.common.atomic_writer import atomic_write_jso
 from clean_qa.k12_clean_qa_pipeline.common.manifests import document_artifacts
 from clean_qa.k12_clean_qa_pipeline.common.minio_client import ObjectStore
 from clean_qa.k12_clean_qa_pipeline.common.progress import utc_now
+from clean_qa.k12_clean_qa_pipeline.common.hashing import sha256_bytes
 from clean_qa.k12_clean_qa_pipeline.stage1_clean.driver import process_document_remote
 from clean_qa.k12_clean_qa_pipeline.stage2_qa.core import process_document as process_stage2
 from runtime.mineru34_hybrid_lake.hybrid_lake_ray_job import HybridLakeActor
+from .lifecycle import WorkerLifecycle
+
+EVENT_LOCK = threading.RLock()
 
 
 def emit_event(
@@ -39,13 +46,14 @@ def emit_event(
         "event": event,
         **details,
     }
-    events.append(row)
-    atomic_write_json(
-        store,
-        args.output_bucket,
-        f"{args.output_prefix.rstrip('/')}/_AUTOSCALING_EVENTS.json",
-        events,
-    )
+    with EVENT_LOCK:
+        events.append(row)
+        atomic_write_json(
+            store,
+            args.output_bucket,
+            f"{args.output_prefix.rstrip('/')}/_AUTOSCALING_EVENTS.json",
+            list(events),
+        )
     print("AUTOSCALE_EVENT " + json.dumps(row, ensure_ascii=False), flush=True)
 
 
@@ -55,22 +63,67 @@ class QAPoolManager:
         store: ObjectStore,
         args: argparse.Namespace,
         events: list[dict[str, Any]],
+        lifecycle: WorkerLifecycle,
     ) -> None:
         self.store = store
         self.args = args
         self.events = events
-        self.pool = QwenPoolCoordinator.remote()
+        self.lifecycle = lifecycle
+        self.pool = QwenPoolCoordinator.remote(args.worker_start_timeout_seconds)
         self.placement_groups: list[Any] = []
         self.endpoints: list[Any] = []
         self.created_at: list[float] = []
         self.pod_metadata: dict[int, dict[str, Any]] = {}
+        self.startup_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qa-startup")
+        self.startup_stop = threading.Event()
+        self.startup_future = None
+        self.requested = 0
+        self.workload = 0
+        self.next_attempt = 0.
+        self.capacity_requested_at = None
+
+    def request_capacity(self, desired: int, workload: int) -> None:
+        if self.capacity_requested_at is None:
+            self.capacity_requested_at = time.monotonic()
+        self.requested = max(self.requested, desired)
+        self.workload = workload
+        self.tick()
+
+    def tick(self) -> None:
+        if self.startup_future is not None:
+            if not self.startup_future.done():
+                return
+            self.startup_future.result()
+            self.startup_future = None
+        if (self.requested and not self.pod_count and self.capacity_requested_at is not None
+                and time.monotonic() - self.capacity_requested_at > self.args.worker_start_timeout_seconds):
+            raise TimeoutError("No A3 capacity became available for a Qwen Worker")
+        if self.requested > self.pod_count and time.monotonic() >= self.next_attempt:
+            self.next_attempt = time.monotonic() + 30
+            self.startup_future = self.startup_pool.submit(self.ensure, self.requested, self.workload)
+
+    def wait_startup(self, references):
+        pending = list(references)
+        values = {}
+        deadline = time.monotonic() + self.args.worker_start_timeout_seconds
+        while pending:
+            self.lifecycle.check()
+            if self.startup_stop.is_set():
+                raise RuntimeError("QA startup cancelled by driver shutdown")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("QA Worker startup timed out")
+            ready, pending = ray.wait(pending, num_returns=1, timeout=2)
+            for reference in ready:
+                values[reference] = ray.get(reference, timeout=5)
+        return [values[reference] for reference in references]
 
     @property
     def pod_count(self) -> int:
         return len(self.placement_groups)
 
     def ensure(self, desired: int, workload: int) -> None:
-        desired = max(0, min(self.args.qa_max_pods, desired))
+        desired = max(self.pod_count, min(self.args.qa_max_pods, desired))
+        desired = self.lifecycle.resize("qwen", desired)
         emit_event(
             self.store,
             self.args,
@@ -114,18 +167,18 @@ class QAPoolManager:
                 requested_at=requested_at,
             )
             new_groups.append((index, pg, requested_at))
+            # Register before health checks so failed startup cannot leak reservations.
+            self.placement_groups.append(pg)
+            self.created_at.append(requested_at)
         if not new_groups:
             return
 
-        ray.get(
-            [pg.ready() for _, pg, _ in new_groups],
-            timeout=self.args.worker_start_timeout_seconds,
-        )
+        self.wait_startup([pg.ready() for _, pg, _ in new_groups])
         scheduled_at = time.time()
         new_endpoints: list[Any] = []
         endpoint_groups: list[tuple[int, Any, float, list[Any]]] = []
         for index, pg, requested_at in new_groups:
-            chip_ids = [8 + index * 2, 9 + index * 2]
+            chip_ids = [-1, -1]
             endpoints = [
                 QwenTP1Endpoint.options(
                     placement_group=pg,
@@ -160,12 +213,10 @@ class QAPoolManager:
                     chip_id=chip_ids[bundle_index],
                 )
             new_endpoints.extend(endpoints)
+            self.endpoints.extend(endpoints)
             endpoint_groups.append((index, pg, requested_at, endpoints))
 
-        health = ray.get(
-            [endpoint.health.remote() for endpoint in new_endpoints],
-            timeout=self.args.worker_start_timeout_seconds,
-        )
+        health = self.wait_startup([endpoint.health.remote() for endpoint in new_endpoints])
         if not all(row.get("healthy") for row in health):
             raise RuntimeError(f"Qwen TP1 endpoints failed health: {health}")
         endpoint_ids = [row["endpoint_id"] for row in health]
@@ -176,9 +227,6 @@ class QAPoolManager:
             for endpoint, row in zip(new_endpoints, health)
         }
         for index, pg, requested_at, endpoints in endpoint_groups:
-            self.placement_groups.append(pg)
-            self.endpoints.extend(endpoints)
-            self.created_at.append(requested_at)
             group_health = [
                 health_by_actor[str(endpoint._actor_id)]
                 for endpoint in endpoints
@@ -218,16 +266,19 @@ class QAPoolManager:
                 )
 
     def snapshot(self) -> dict[str, Any]:
-        return ray.get(self.pool.snapshot.remote())
+        return ray.get(self.pool.snapshot.remote(), timeout=20)
 
     def close(self) -> None:
+        self.startup_stop.set()
+        self.startup_pool.shutdown(wait=True, cancel_futures=True)
         try:
             endpoint_snapshots = (
                 ray.get(
                     [
                         endpoint.snapshot.remote()
                         for endpoint in self.endpoints
-                    ]
+                    ],
+                    timeout=10,
                 )
                 if self.endpoints
                 else []
@@ -245,7 +296,7 @@ class QAPoolManager:
                         f"qa-pod-{index // 2}-actor-{index % 2}"
                     ),
                     "actor_id": str(endpoint._actor_id),
-                    "chip_id": 8 + index,
+                    "chip_id": -1,
                 }
                 for index, endpoint in enumerate(self.endpoints)
             ]
@@ -289,6 +340,9 @@ class QAPoolManager:
             list(enumerate(self.placement_groups))
         ):
             remove_placement_group(pg)
+        self.lifecycle.resize("qwen", 0)
+        self.lifecycle.wait_empty("qwen")
+        for index in reversed(range(len(self.placement_groups))):
             metadata = self.pod_metadata.get(index, {})
             emit_event(
                 self.store,
@@ -315,39 +369,44 @@ def create_mineru_pool(
     args: argparse.Namespace,
     store: ObjectStore,
     events: list[dict[str, Any]],
-) -> tuple[Any, dict[str, Any], dict[str, dict[str, Any]]]:
+    lifecycle: WorkerLifecycle,
+    groups: list[Any],
+    actors: dict[str, Any],
+    document_count: int,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     requested_at = time.time()
-    pg = placement_group(
-        [
-            {"CPU": 32, "NPU": 1, "MINERU_NPU": 1},
-            {"CPU": 32, "NPU": 1, "MINERU_NPU": 1},
-        ],
-        strategy="STRICT_PACK",
-        name=f"{args.ray_job_id}-mineru-pg",
-    )
-    emit_event(
-        store,
-        args,
-        events,
-        "mineru_resource_manager",
-        "pod_requested",
-        requested_at=requested_at,
-    )
-    ray.get(pg.ready(), timeout=args.worker_start_timeout_seconds)
-    actors = {
-        "A": HybridLakeActor.options(
-            placement_group=pg,
-            placement_group_bundle_index=0,
-            name=f"{args.ray_job_id}-mineru-a",
-            lifetime="non_detached",
-        ).remote("A", 14, "http://127.0.0.1:30001", list(range(0, 32))),
-        "B": HybridLakeActor.options(
-            placement_group=pg,
-            placement_group_bundle_index=1,
-            name=f"{args.ray_job_id}-mineru-b",
-            lifetime="non_detached",
-        ).remote("B", 15, "http://127.0.0.1:30002", list(range(32, 64))),
-    }
+    desired = min(args.mineru_max_workers, max(1, math.ceil(document_count / 8)))
+    count = lifecycle.resize("mineru", desired)
+    if count == 0:
+        raise RuntimeError("No A3 capacity for one dual-device MinerU Worker")
+    for pod_index in range(count):
+        pg = placement_group(
+            [
+                {"CPU": 32, "NPU": 1, "MINERU_NPU": 1},
+                {"CPU": 32, "NPU": 1, "MINERU_NPU": 1},
+            ],
+            strategy="STRICT_PACK",
+            name=f"{args.ray_job_id}-mineru-pg-{pod_index}",
+        )
+        groups.append(pg)
+        emit_event(
+            store,
+            args,
+            events,
+            "mineru_resource_manager",
+            "pod_requested",
+            requested_at=requested_at,
+            pod_index=pod_index,
+        )
+        ray.get(pg.ready(), timeout=args.worker_start_timeout_seconds)
+        for index in range(2):
+            service = "ABCD"[pod_index * 2 + index]
+            actors[service] = HybridLakeActor.options(
+                placement_group=pg, placement_group_bundle_index=index,
+                name=f"{args.ray_job_id}-mineru-{service.lower()}",
+                lifetime="non_detached",
+            ).remote(service, None, f"http://127.0.0.1:{30001 + index}",
+                     list(range(index * 32, (index + 1) * 32)))
     for service, actor in actors.items():
         emit_event(
             store,
@@ -357,7 +416,7 @@ def create_mineru_pool(
             "requested",
             serve_id=f"mineru-serve-{service.lower()}",
             actor_id=str(actor._actor_id),
-            chip_id=14 if service == "A" else 15,
+            chip_id=-1,
         )
     health = ray.get(
         [actor.health.remote() for actor in actors.values()],
@@ -375,7 +434,8 @@ def create_mineru_pool(
             "pod_name": node_names.get(str(row.get("node_id")), "unknown"),
             "serve_id": f"mineru-serve-{service.lower()}",
             "actor_id": str(actors[service]._actor_id),
-            "chip_id": int(row["logical_id"]),
+            "chip_id": int(row["physical_id"]),
+            "pod_index": "ABCD".index(service) // 2,
             "lifecycle": "ready",
         }
         resources[service] = resource
@@ -390,6 +450,10 @@ def create_mineru_pool(
         pod_name=next(iter(resources.values()))["pod_name"],
         actors=list(resources.values()),
     )
+    for pod_index in range(count):
+        rows = [r for r in resources.values() if r["pod_index"] == pod_index]
+        emit_event(store, args, events, "mineru_worker", "pod_ready",
+                   pod_index=pod_index, pod_name=rows[0]["pod_name"], actors=rows)
     for resource in resources.values():
         emit_event(
             store,
@@ -399,12 +463,12 @@ def create_mineru_pool(
             "ready",
             **resource,
         )
-    return pg, actors, resources
+    return actors, resources
 
 
-def assign_services(documents: list[dict[str, Any]]) -> dict[str, deque]:
-    queues = {"A": deque(), "B": deque()}
-    load = {"A": 0, "B": 0}
+def assign_services(documents: list[dict[str, Any]], services=("A", "B")) -> dict[str, deque]:
+    queues = {service: deque() for service in services}
+    load = {service: 0 for service in services}
     for document in sorted(
         documents,
         key=lambda row: int(row.get("estimated_page_count", 1)),
@@ -431,6 +495,31 @@ def count_stage1_workload(
     return min(maximum, max(1, blocks))
 
 
+@ray.remote(num_cpus=1, max_retries=0)
+def validate_reused_stage1(bucket, prefix, document):
+    store = ObjectStore()
+    root = f"{prefix.rstrip('/')}/{document['document_id']}"
+    marker = store.read_json(bucket, root + "/_SUCCESS.json")
+    if marker.get("document_id") != document["document_id"] or marker.get("source_etag") != document["etag"]:
+        raise RuntimeError("Reused Stage 1 input identity/ETag mismatch")
+    hashes = marker.get("artifact_sha256", {})
+    if not hashes or not {"blocks.jsonl", "clean.md", "exercises.jsonl"}.issubset(hashes):
+        raise RuntimeError("Incomplete reused Stage 1 artifact contract")
+    for name, expected in hashes.items():
+        if name not in {"clean.md", "book_metadata.json", "blocks.jsonl", "exercises.jsonl", "image_manifest.jsonl", "quarantine.jsonl", "cleaning_report.json"}:
+            raise RuntimeError("Unexpected reused Stage 1 artifact path")
+        body = store.read_bytes(bucket, root + "/" + name)
+        if sha256_bytes(body) != expected:
+            raise RuntimeError(f"Reused Stage 1 SHA mismatch: {name}")
+        if name.endswith(".jsonl"):
+            for line in body.splitlines():
+                if line.strip():
+                    json.loads(line)
+    if sha256_bytes(store.read_bytes(marker["source_bucket"], marker["source_markdown_key"])) != marker["source_sha256"]:
+        raise RuntimeError("Original MinerU Markdown changed; refusing reuse")
+    return {"status": "skipped", "metrics": marker.get("metrics", {}), "reused": True}
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser()
     result.add_argument("--manifest-bucket", required=True)
@@ -443,11 +532,12 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--output-prefix", required=True)
     result.add_argument("--ray-job-id", required=True)
     result.add_argument("--mineru-batch-size", type=int, default=4)
+    result.add_argument("--mineru-max-workers", type=int, default=2)
     result.add_argument("--inference-slots", type=int, default=4)
     result.add_argument("--queue-size", type=int, default=8)
     result.add_argument("--pair-timeout-seconds", type=int, default=7200)
     result.add_argument("--worker-start-timeout-seconds", type=int, default=1800)
-    result.add_argument("--qa-max-pods", type=int, default=3)
+    result.add_argument("--qa-max-pods", type=int, default=6)
     result.add_argument("--qa-actors-per-pod", type=int, default=2)
     result.add_argument(
         "--generation-max-inflight-per-actor", type=int, default=8
@@ -463,6 +553,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--chapter-max-units", type=int, default=12)
     result.add_argument("--document-max-units", type=int, default=48)
     result.add_argument("--resume", action="store_true")
+    result.add_argument("--reuse-stage1", action="store_true")
     return result
 
 
@@ -470,6 +561,10 @@ def main() -> None:
     args = parser().parse_args()
     if args.mineru_batch_size != 4:
         raise ValueError("this reviewed Job requires mineru_batch_size=4")
+    if not (1 <= args.mineru_max_workers <= 2 and 1 <= args.qa_max_pods <= 6):
+        raise ValueError("Worker caps must be MinerU<=2, QA<=6")
+    if args.qa_actors_per_pod != 2:
+        raise ValueError("Each QA Worker must contain two TP1 endpoints")
     ray.init(address="auto")
     store = ObjectStore()
     documents = store.read_json(
@@ -491,11 +586,19 @@ def main() -> None:
     }
     active: dict[Any, dict[str, Any]] = {}
     results: dict[str, dict[str, Any]] = {}
-    mineru_pg = None
+    mineru_groups: list[Any] = []
     mineru_actors: dict[str, Any] = {}
     mineru_resources: dict[str, dict[str, Any]] = {}
     mineru_released = False
-    qa = QAPoolManager(store, args, events)
+    prefix = os.environ.get("K12_WORKER_DEPLOYMENT_PREFIX", "k12-platform-cpu-k12-clean-qa-pipeline")
+    lifecycle = WorkerLifecycle(args.ray_job_id, os.environ.get("QWEN_NAMESPACE", "k12"),
+                                prefix + "-mineru", prefix + "-qwen")
+    lifecycle.acquire()
+    try:
+        qa = QAPoolManager(store, args, events, lifecycle)
+    except BaseException:
+        lifecycle.close()
+        raise
     qa_started = False
     qa_workload: dict[str, int] = {}
     qa_observation: dict[str, Any] = {}
@@ -509,7 +612,8 @@ def main() -> None:
             {
                 "updated_at": utc_now(),
                 "documents": states,
-                "qa_worker_pods_ready": qa.pod_count,
+                "qa_worker_pods_requested": qa.pod_count,
+                "qa_worker_pods_ready": len(qa.pod_metadata),
                 "qa_vllm_actors_ready": len(qa.endpoints),
                 "resources": {
                     "mineru": list(mineru_resources.values()),
@@ -549,7 +653,7 @@ def main() -> None:
         write_progress()
 
     def release_mineru_workers(reason: str) -> None:
-        nonlocal mineru_pg, mineru_actors, mineru_released
+        nonlocal mineru_actors, mineru_released
         if mineru_released:
             return
         pod_name = (
@@ -588,9 +692,11 @@ def main() -> None:
             if resource:
                 resource["lifecycle"] = "released"
         mineru_actors = {}
-        if mineru_pg is not None:
-            remove_placement_group(mineru_pg)
-            mineru_pg = None
+        for pg in mineru_groups:
+            remove_placement_group(pg)
+        mineru_groups.clear()
+        lifecycle.resize("mineru", 0)
+        lifecycle.wait_empty("mineru")
         emit_event(
             store,
             args,
@@ -612,12 +718,23 @@ def main() -> None:
         )
 
     try:
-        (
-            mineru_pg,
-            mineru_actors,
-            mineru_resources,
-        ) = create_mineru_pool(args, store, events)
-        service_queues = assign_services(documents)
+        if args.reuse_stage1:
+            if args.output_prefix.rstrip('/').startswith(args.stage1_prefix.rstrip('/') + '/') or args.output_prefix.rstrip('/') == args.stage1_prefix.rstrip('/'):
+                raise ValueError("QA output must not overlap reused Stage 1 input")
+            for document in documents:
+                document_id = document["document_id"]
+                update_stage(document_id, "mineru", "completed", reused=True)
+                transition(document_id, "cleaning")
+                update_stage(document_id, "cleaning", "busy", reused=True)
+                ref = validate_reused_stage1.remote(args.output_bucket, args.stage1_prefix, document)
+                active[ref] = {"stage": "cleaning", "document": document}
+        else:
+            (
+                mineru_actors,
+                mineru_resources,
+            ) = create_mineru_pool(args, store, events, lifecycle, mineru_groups,
+                               mineru_actors, len(documents))
+        service_queues = assign_services(documents, tuple(mineru_actors)) if mineru_actors else {}
         routing_plan = []
         for service, queue in service_queues.items():
             resource = mineru_resources[service]
@@ -645,7 +762,7 @@ def main() -> None:
                 "documents": routing_plan,
             },
         )
-        service_busy = {"A": False, "B": False}
+        service_busy = {service: False for service in mineru_actors}
 
         def submit_mineru(service: str) -> None:
             if service_busy[service] or not service_queues[service]:
@@ -704,9 +821,11 @@ def main() -> None:
             }
             service_busy[service] = True
 
-        submit_mineru("A")
-        submit_mineru("B")
+        for service in mineru_actors:
+            submit_mineru(service)
         while active:
+            lifecycle.check()
+            qa.tick()
             ready, _ = ray.wait(list(active), num_returns=1, timeout=2)
             if not ready:
                 if qa_started and time.time() - last_observation_write >= 5:
@@ -835,7 +954,7 @@ def main() -> None:
                     args.qa_max_pods,
                     max(1, math.ceil(total_workload / capacity)),
                 )
-                qa.ensure(desired, total_workload)
+                qa.request_capacity(desired, total_workload)
                 qa_started = True
                 try:
                     qa_observation = qa.snapshot()
@@ -924,8 +1043,18 @@ def main() -> None:
         if failed:
             raise RuntimeError(f"{len(failed)} documents failed")
     finally:
-        qa.close()
-        release_mineru_workers("driver_shutdown")
+        for reference in active:
+            try:
+                ray.cancel(reference, force=False, recursive=True)
+            except Exception as exc:
+                print(f"Task cancellation failed: {exc!r}", flush=True)
+        try:
+            qa.close()
+        finally:
+            try:
+                release_mineru_workers("driver_shutdown")
+            finally:
+                lifecycle.close()
         emit_event(
             store,
             args,

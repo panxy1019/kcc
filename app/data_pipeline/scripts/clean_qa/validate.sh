@@ -10,6 +10,7 @@ python3 -m compileall -q \
   "$PIPELINE_ROOT/src/legacy"
 
 export PYTHONPATH="$PIPELINE_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+python3 "$SCRIPT_DIR/validate_profile_contracts.py"
 python3 -m unittest discover \
   -s "$PIPELINE_ROOT/src/clean_qa/k12_clean_qa_pipeline/common/tests"
 python3 -m unittest discover \

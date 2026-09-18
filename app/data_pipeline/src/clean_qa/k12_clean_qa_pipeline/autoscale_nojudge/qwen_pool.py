@@ -14,6 +14,7 @@ from typing import Any
 import ray
 
 from clean_qa.k12_clean_qa_pipeline.stage2_qa.helpers import json_from_content
+from .device_mapping import service_device
 
 
 def physical_endpoint_identity(
@@ -21,7 +22,15 @@ def physical_endpoint_identity(
     port: int,
     fallback_chip_id: int,
 ) -> dict[str, Any]:
-    """Resolve the physical worker group after Ray has placed the actor."""
+    """Use the same runtime allocation as the local vLLM service, when configured."""
+    if os.environ.get("NPU_MAPPING_FILE"):
+        device = service_device(port - 8000)
+        return {
+            "worker_group": "qa-auto",
+            "chip_id": device["physical_id"],
+            "logical_id": device["logical_id"],
+            "serve_id": f"{pod_name}-vllm-{port - 8000}",
+        }
     match = re.search(r"qa-(\d+)-(\d+)-worker", pod_name)
     if not match:
         return {
@@ -62,10 +71,17 @@ class QwenTP1Endpoint:
         self.pod_index = pod_index
         self.pod_name = os.environ.get("HOSTNAME", "unknown")
         identity = physical_endpoint_identity(self.pod_name, port, chip_id)
-        self.worker_group = identity["worker_group"]
+        self.worker_group = (
+            f"qa-pod-{pod_index}" if identity["worker_group"] == "qa-auto"
+            else identity["worker_group"]
+        )
         self.chip_id = identity["chip_id"]
-        self.endpoint_id = identity["serve_id"]
-        self.serve_id = identity["serve_id"]
+        self.logical_id = identity.get("logical_id", self.chip_id)
+        self.endpoint_id = (
+            f"{self.worker_group}-vllm-{port - 8000}"
+            if identity["worker_group"] == "qa-auto" else identity["serve_id"]
+        )
+        self.serve_id = self.endpoint_id
         self.port = port
         self.actor_id = str(ray.get_runtime_context().get_actor_id())
         self.api_base = f"http://127.0.0.1:{port}"
@@ -84,6 +100,8 @@ class QwenTP1Endpoint:
             "output_tokens": 0,
             "active": 0,
             "max_active": 0,
+            "truncated_responses": 0,
+            "last_error": None,
             "latencies": [],
         }
         self.active_assignments: dict[str, dict[str, Any]] = {}
@@ -133,6 +151,7 @@ class QwenTP1Endpoint:
                 "serve_id": self.serve_id,
                 "actor_id": self.actor_id,
                 "chip_id": self.chip_id,
+                "logical_id": self.logical_id,
                 "processing_started_at": processing_started_at,
                 "dispatch_queue_wait": round(dispatch_queue_wait, 6),
                 "serve_queue_wait": round(serve_queue_wait, 6),
@@ -149,23 +168,33 @@ class QwenTP1Endpoint:
             self.first_request_at = self.first_request_at or time.time()
             try:
                 last_error: Exception | None = None
+                token_budget = max_tokens
                 for attempt in range(self.max_retries + 1):
                     started = time.monotonic()
                     try:
                         payload = await asyncio.to_thread(
-                            self._post, messages, max_tokens
+                            self._post, messages, token_budget
                         )
                         latency = time.monotonic() - started
                         usage = payload.get("usage", {})
-                        content = payload["choices"][0]["message"]["content"]
-                        result = json_from_content(content)
-                        self.stats["requests"] += 1
                         self.stats["input_tokens"] += int(
                             usage.get("prompt_tokens", 0)
                         )
                         self.stats["output_tokens"] += int(
                             usage.get("completion_tokens", 0)
                         )
+                        choice = payload["choices"][0]
+                        if choice.get("finish_reason") == "length":
+                            self.stats["truncated_responses"] += 1
+                            previous_budget = token_budget
+                            token_budget = min(token_budget * 2, max(max_tokens, 4800))
+                            raise ValueError(
+                                f"Truncated Qwen response at {previous_budget} tokens; "
+                                f"retry budget={token_budget}"
+                            )
+                        content = choice["message"]["content"]
+                        result = json_from_content(content)
+                        self.stats["requests"] += 1
                         self.stats["latencies"].append(latency)
                         self.last_request_at = time.time()
                         return {
@@ -173,6 +202,8 @@ class QwenTP1Endpoint:
                             "latency_seconds": round(latency, 3),
                             "usage": usage,
                             "endpoint_id": self.endpoint_id,
+                            "attempts": attempt + 1,
+                            "max_tokens": token_budget,
                             "routing": {
                                 **active_assignment,
                                 "status": "completed",
@@ -190,6 +221,7 @@ class QwenTP1Endpoint:
                         urllib.error.HTTPError,
                     ) as exc:
                         last_error = exc
+                        self.stats["last_error"] = repr(exc)
                         self.stats["errors"] += 1
                         if attempt == self.max_retries:
                             break
@@ -225,6 +257,7 @@ class QwenTP1Endpoint:
                     "scheduling_id": self.scheduling_id,
                     "actor_id": self.actor_id,
                     "chip_id": self.chip_id,
+                    "logical_id": self.logical_id,
                     "port": self.port,
                     "ready_at": time.time(),
                 }
@@ -247,6 +280,7 @@ class QwenTP1Endpoint:
             "worker_group": self.worker_group,
             "actor_id": self.actor_id,
             "chip_id": self.chip_id,
+            "logical_id": self.logical_id,
             "scheduling_id": self.scheduling_id,
             "port": self.port,
             "api_base": self.api_base,
@@ -275,7 +309,8 @@ class QwenTP1Endpoint:
 class QwenPoolCoordinator:
     """Least-inflight dispatcher across dynamically attached TP1 endpoints."""
 
-    def __init__(self) -> None:
+    def __init__(self, endpoint_wait_timeout: float = 1800) -> None:
+        self.endpoint_wait_timeout = endpoint_wait_timeout
         self.endpoints: list[Any] = []
         self.endpoint_ids: list[str] = []
         self.inflight: list[int] = []
@@ -306,6 +341,8 @@ class QwenPoolCoordinator:
             raise ValueError("Judge is disabled for the autoscale no-Judge job")
         queued_at = time.monotonic()
         while True:
+            if time.monotonic() - queued_at > self.endpoint_wait_timeout:
+                raise TimeoutError("No healthy Qwen endpoint became available before startup deadline")
             async with self.lock:
                 if self.endpoints:
                     index = min(

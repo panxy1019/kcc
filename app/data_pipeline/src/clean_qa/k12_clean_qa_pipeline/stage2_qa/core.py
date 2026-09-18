@@ -133,6 +133,7 @@ def process_document(
     target = f"{output_prefix.rstrip('/')}/{document_id}"
     stage1_success = store.read_json(stage1_bucket, f"{source}/_SUCCESS.json")
     contract = {
+        "quality_contract_version": 3,
         "stage1_artifact_sha256": stage1_success["artifact_sha256"],
         "stage2_version": STAGE2_VERSION,
         "prompt_version": PROMPT_VERSION,
@@ -182,6 +183,8 @@ def process_document(
     if resume and store.exists(output_bucket, marker_key):
         marker = store.read_json(output_bucket, marker_key)
         if marker.get("input_contract_sha256") == canonical_sha256(contract):
+            for stage in ("qa_mcq", "schema_validate", "minio_write"):
+                observe(stage, "completed", reused=True, metrics=marker["metrics"])
             return {
                 "document_id": document_id,
                 "status": "skipped",
@@ -225,6 +228,8 @@ def process_document(
         else:
             eligible_blocks.append(block)
     all_eligible_blocks = eligible_blocks
+    if max_blocks_per_document <= 0:
+        max_blocks_per_document = len(all_eligible_blocks)
     eligible_blocks = []
     selected_ids: set[str] = set()
     for block_type in (
@@ -316,6 +321,7 @@ def process_document(
         pending[ref] = batch
         return True
 
+    generation_errors = []
     for _ in range(min(block_inflight, len(batches))):
         submit_one()
     while pending:
@@ -339,18 +345,25 @@ def process_document(
                         row,
                     )
             except Exception as exc:
+                generation_errors.append(repr(exc))
                 for block in batch:
                     rejected.append(
                         {
                             "document_id": document_id,
                             "block_id": block["block_id"],
-                            "rejection_reason": "source_not_answerable",
+                            "rejection_reason": "qwen_request_failed",
                             "stage": "qwen_generation",
                             "error": repr(exc),
                         }
                     )
             submit_one()
 
+    if generation_errors:
+        error = f"{len(generation_errors)}/{len(batches)} Qwen generation batches failed: {generation_errors[0]}"
+        _write_jsonl(store, output_bucket, f"{target}/rejected.jsonl", rejected)
+        atomic_write_json(store, output_bucket, f"{target}/_FAILED.json", {"error": error})
+        observe("qa_mcq", "failed", error=error)
+        raise RuntimeError(error)
     observation["qwen_assignments"] = qwen_assignments
     observe(
         "qa_mcq",
@@ -629,6 +642,11 @@ def process_document(
             "application/x-ndjson" if name.endswith(".jsonl") else "application/json",
         )
         artifact_hashes[name] = canonical_sha256(value)
+    if generation_units and not (qa_verified or mcq_verified):
+        error = "Eligible generation units produced zero accepted QA/MCQ items"
+        atomic_write_json(store, output_bucket, f"{target}/_FAILED.json", {"error": error})
+        observe("minio_write", "failed", error=error)
+        raise RuntimeError(error)
     marker = {
         "document_id": document_id,
         "input_contract_sha256": canonical_sha256(contract),

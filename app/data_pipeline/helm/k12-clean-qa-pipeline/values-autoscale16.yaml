@@ -1,0 +1,36 @@
+# Deployment-driven autoscaling on one 16-device A3. No fixed physical IDs.
+workerLifecycle:
+  enabled: true
+  independentWorkers: true
+  schedulerName: volcano
+  memoryReserve: 64Gi
+ray:
+  enableInTreeAutoscaling: false
+mineru:
+  standaloneEnabled: true
+  rayWorkerGroupEnabled: false
+  replicas: 0
+  maxReplicas: 2
+  physicalDevices: []
+  nodeSelector:
+    accelerator-type: module-a3-16
+  resources:
+    requests: {cpu: "64", memory: 256Gi}
+    limits: {cpu: "64", memory: 256Gi}
+qwen:
+  runtime:
+    guardEmbeddingCopy: true
+  standaloneEnabled: true
+  rayWorkerGroupsEnabled: false
+  replicas: 0
+  maxReplicas: 6
+  physicalDevices: []
+  nodeSelector:
+    accelerator-type: module-a3-16
+  resources:
+    vllm:
+      requests: {cpu: "32", memory: 192Gi}
+      limits: {cpu: "32", memory: 192Gi}
+    rayBridge:
+      requests: {cpu: "8", memory: 32Gi}
+      limits: {cpu: "8", memory: 32Gi}

@@ -1,0 +1,56 @@
+{{- if .Values.workerLifecycle.enabled }}
+{{- if or .Values.mineru.rayWorkerGroupEnabled .Values.qwen.rayWorkerGroupsEnabled }}
+{{- fail "Deployment lifecycle cannot coexist with KubeRay NPU worker groups" }}
+{{- end }}
+{{- if or (ne (int .Values.mineru.npuCount) 2) (ne (int .Values.qwen.npuCount) 2) (ne (int .Values.qwen.tensorParallelSize) 1) }}
+{{- fail "Automatic lifecycle requires two devices per Pod and Qwen TP1" }}
+{{- end }}
+{{- if or (ne (len .Values.mineru.servers) 2) (ne (len .Values.qwen.endpoints) 2) }}
+{{- fail "Automatic lifecycle requires exactly two local model endpoints per Worker" }}
+{{- end }}
+{{- if or (ne (int (index .Values.mineru.servers 0).port) 30001) (ne (int (index .Values.mineru.servers 1).port) 30002) (ne (int (index .Values.qwen.endpoints 0).port) 8000) (ne (int (index .Values.qwen.endpoints 1).port) 8001) }}
+{{- fail "Automatic lifecycle requires MinerU ports 30001/30002 and Qwen ports 8000/8001" }}
+{{- end }}
+{{- if or (ne (int .Values.mineru.replicas) 0) (ne (int .Values.qwen.replicas) 0) }}
+{{- fail "Automatic lifecycle workers must install at replicas=0" }}
+{{- end }}
+{{- range $role := list "mineru" "qwen" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include (printf "k12-clean-qa.%sName" $role) $ }}-launcher
+  namespace: {{ include "k12-clean-qa.namespace" $ }}
+data:
+  npu_worker.py: |
+{{ $.Files.Get "files/npu_worker.py" | indent 4 }}
+  embedding_copy_guard.py: |
+{{ $.Files.Get "files/embedding_copy_guard.py" | indent 4 }}
+  start_{{ $role }}.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    source /usr/local/Ascend/driver/bin/setenv.bash 2>/dev/null || true
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024 TASK_QUEUE_ENABLE=1
+    exec python3 /opt/k12-launcher/npu_worker.py {{ $role }}
+  runtime.json: |
+{{- $commands := list }}
+{{- $ports := list }}
+{{- if eq $role "mineru" }}
+{{- range $.Values.mineru.servers }}
+{{- $ports = append $ports .port }}
+{{- $commands = append $commands (list "mineru-vllm-server" "--host" "0.0.0.0" "--port" (toString .port) "--gpu-memory-utilization" (toString $.Values.mineru.runtime.gpuMemoryUtilization) "--max-num-seqs" (toString $.Values.mineru.runtime.maxNumSeqs) "--max-num-batched-tokens" (toString $.Values.mineru.runtime.maxNumBatchedTokens)) }}
+{{- end }}
+{{- else }}
+{{- range $.Values.qwen.endpoints }}
+{{- $ports = append $ports .port }}
+{{- $command := list "vllm" "serve" $.Values.qwen.modelPath "--host" "0.0.0.0" "--port" (toString .port) "--served-model-name" $.Values.qwen.modelName "--tensor-parallel-size" "1" "--data-parallel-size" "1" "--quantization" "ascend" "--dtype" "bfloat16" "--max-model-len" (toString $.Values.qwen.runtime.maxModelLen) "--max-num-seqs" (toString $.Values.qwen.runtime.maxNumSeqs) "--max-num-batched-tokens" (toString $.Values.qwen.runtime.maxNumBatchedTokens) "--gpu-memory-utilization" (toString $.Values.qwen.runtime.gpuMemoryUtilization) "--trust-remote-code" "--compilation-config" $.Values.qwen.runtime.compilationConfig "--additional-config" $.Values.qwen.runtime.additionalConfig }}
+{{- if $.Values.qwen.runtime.enableExpertParallel }}{{- $command = append $command "--enable-expert-parallel" }}{{- end }}
+{{- if not $.Values.qwen.runtime.enablePrefixCaching }}{{- $command = append $command "--no-enable-prefix-caching" }}{{- end }}
+{{- $commands = append $commands $command }}
+{{- end }}
+{{- end }}
+    {{ dict "commands" $commands "ports" $ports "startupTimeout" 1200 "guardEmbeddingCopy" (and (eq $role "qwen") $.Values.qwen.runtime.guardEmbeddingCopy) | toJson }}
+{{- end }}
+{{- end }}
