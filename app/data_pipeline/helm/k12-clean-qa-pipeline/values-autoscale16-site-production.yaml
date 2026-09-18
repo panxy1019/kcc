@@ -38,6 +38,10 @@ dagster:
       value: full
 ray:
   head:
+    # Live audited contract: the Head predates the lifecycle envs and the Ray job
+    # submits namespace/prefix through runtime_env. Keep the running cluster
+    # unchanged so the GitOps sync does not restart the CPU Ray control plane.
+    lifecycleEnv: false
     image:
       repository: 110.120.0.3:30670/container-images/platform/kcc-data-pipeline
       tag: 0.4.0-cpu-528da6f@sha256:f37687ea197794cbeb471505f193c19adbbb5e29133b245dff6c505dc1756718
@@ -48,6 +52,11 @@ ray:
       requests: {cpu: '1', memory: 2Gi}
       limits: {cpu: '1', memory: 2Gi}
   cpuWorker:
+    # Live audited startup contract: keep the explicit ray start command that the
+    # running CPU worker uses, instead of relying on unvalidated operator injection.
+    command: ["/bin/bash", "-lc", "--"]
+    args:
+      - 'exec ray start --address=k12-platform-cpu-k12-clean-qa-pipeline-k12-clean-qa-head-svc.k12.svc.cluster.local:6379 --num-cpus=8 --resources="{\"CPU_DATA\":1}" --block'
     replicas: 1
     nodeSelector:
       kubernetes.io/arch: amd64

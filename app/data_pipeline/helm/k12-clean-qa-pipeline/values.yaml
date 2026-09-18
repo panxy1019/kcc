@@ -93,11 +93,14 @@ ray:
       kubernetes.io/arch: amd64
     affinity: {}
     tolerations: []
+    lifecycleEnv: true
     service:
       dashboardPort: 8265
       clientPort: 10001
   cpuWorker:
     enabled: true
+    command: []
+    args: []
     groupName: cpu-data-worker
     replicas: 1
     minReplicas: 1

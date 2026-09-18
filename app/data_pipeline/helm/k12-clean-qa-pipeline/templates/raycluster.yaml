@@ -46,12 +46,14 @@ spec:
               failureThreshold: 120
             {{- end }}
             env:
+              {{- if .Values.ray.head.lifecycleEnv }}
               - name: QWEN_NAMESPACE
                 value: {{ include "k12-clean-qa.namespace" . | quote }}
               - name: K12_WORKER_DEPLOYMENT_PREFIX
                 value: {{ include "k12-clean-qa.fullname" . | quote }}
               - name: K12_A3_MEMORY_RESERVE
                 value: {{ .Values.workerLifecycle.memoryReserve | quote }}
+              {{- end }}
               {{- include "k12-clean-qa.s3Env" . | nindent 14 }}
               {{- include "k12-clean-qa.proxyEnv" . | nindent 14 }}
             ports:
@@ -91,6 +93,14 @@ spec:
             - name: ray-worker
               image: "{{ .Values.ray.head.image.repository }}:{{ .Values.ray.head.image.tag }}"
               imagePullPolicy: {{ .Values.ray.head.image.pullPolicy }}
+              {{- with .Values.ray.cpuWorker.command }}
+              command:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              {{- with .Values.ray.cpuWorker.args }}
+              args:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
               env:
                 {{- include "k12-clean-qa.s3Env" . | nindent 16 }}
                 {{- include "k12-clean-qa.proxyEnv" . | nindent 16 }}
