@@ -1,0 +1,35 @@
+# Audited site runtime references only; no credential values.
+# Combine with values-autoscale16.yaml. S3 IAM must be prepared separately.
+serviceAccount:
+  create: false
+  name: k12-data-pipeline
+externalS3:
+  endpoint: http://minio-k12.k12-lake.svc.cluster.local:9000
+dagster:
+  image:
+    repository: 110.120.0.3:30670/container-images/platform/kcc-data-pipeline
+    tag: 0.5.3-autoscale16-20260918-r9@sha256:5aedca9e61299a76b0f791d68623f3e9eaa330eb9c39152ecc32efb0747077cf
+ray:
+  head:
+    image:
+      repository: 110.120.0.3:30670/container-images/platform/kcc-data-pipeline
+      tag: 0.4.0-cpu-528da6f@sha256:f37687ea197794cbeb471505f193c19adbbb5e29133b245dff6c505dc1756718
+    resources:
+      requests: {cpu: "1", memory: 2Gi}
+      limits: {cpu: "1", memory: 2Gi}
+  cpuWorker:
+    # The template uses the Head image. This runtime is Python 3.11.13/Ray 2.48.
+    replicas: 1
+    rayStartParams:
+      num-cpus: "8"
+    resources:
+      requests: {cpu: "8", memory: 32Gi}
+      limits: {cpu: "8", memory: 32Gi}
+mineru:
+  image:
+    repository: 110.120.0.3:30670/container-images/platform/kcc-mineru-npu
+    tag: official-v0.11.0-20260715-ray248-lake-20260716@sha256:878cce76d3e954cbddec8d7870d8d7288ce1e561fc52a99cf2d5346efee026ae
+qwen:
+  image:
+    repository: 110.120.0.3:30670/container-images/platform/kcc-qwen-vllm-ascend
+    tag: v0.21.0rc1-a3-20260713-s3@sha256:d6f9824f0460e1bc814e4eb2466c5dfd5878b821263c42bd1d17cc9b0504cc28

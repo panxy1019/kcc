@@ -1,0 +1,32 @@
+{{- if .Values.ray.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "k12-clean-qa.fullname" . }}-ray-internal
+  namespace: {{ include "k12-clean-qa.namespace" . }}
+  labels:
+    {{- include "k12-clean-qa.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "k12-clean-qa.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: ray-head
+  policyTypes: [Ingress]
+  ingress:
+    # Ray also uses dynamically assigned actor/object-manager TCP ports.
+    - from:
+        - podSelector:
+            matchLabels:
+              ray.io/cluster: {{ include "k12-clean-qa.rayClusterName" . }}
+        - podSelector:
+            matchLabels:
+              {{- include "k12-clean-qa.selectorLabels" . | nindent 14 }}
+            matchExpressions:
+              - key: k12.ai/workload
+                operator: In
+                values:
+                  - {{ include "k12-clean-qa.mineruName" . }}
+                  - {{ include "k12-clean-qa.qwenName" . }}
+      ports:
+        - {protocol: TCP, port: 1, endPort: 65535}
+{{- end }}

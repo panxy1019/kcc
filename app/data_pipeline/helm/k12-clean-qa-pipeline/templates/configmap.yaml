@@ -90,6 +90,7 @@ data:
       training_jsonl_prefix: {{ .Values.collectors.trainingJsonl.outputPrefix | quote }}
       require_verified: {{ .Values.collectors.trainingJsonl.requireVerified }}
       require_judge_accept: {{ .Values.collectors.trainingJsonl.requireJudgeAccept }}
+{{- if not .Values.workerLifecycle.enabled }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -250,3 +251,4 @@ data:
     set -e
     echo "A Qwen endpoint exited with status $status" >&2
     exit "$status"
+{{- end }}

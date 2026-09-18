@@ -1,0 +1,21 @@
+ARG BASE_IMAGE=110.120.0.3:30670/container-images/platform/kcc-data-pipeline:0.5.1-npu-smoke-3b51c26
+FROM ${BASE_IMAGE}
+
+# This overlay preserves the currently deployed runtime and only adds the two
+# Dagster asset demonstrations plus their aggregation imports.
+COPY src/clean_qa/mineru_dagster/assets/demo_io.py \
+     src/clean_qa/mineru_dagster/assets/platform_audit.py \
+     src/clean_qa/mineru_dagster/assets/textbook_statistics.py \
+     /opt/data-pipeline/src/clean_qa/mineru_dagster/assets/
+COPY src/clean_qa/mineru_dagster/assets/__init__.py \
+     /opt/data-pipeline/src/clean_qa/mineru_dagster/assets/__init__.py
+COPY src/clean_qa/mineru_dagster/checks/demo_checks.py \
+     /opt/data-pipeline/src/clean_qa/mineru_dagster/checks/demo_checks.py
+COPY src/clean_qa/mineru_dagster/checks/__init__.py \
+     /opt/data-pipeline/src/clean_qa/mineru_dagster/checks/__init__.py
+COPY src/clean_qa/mineru_dagster/jobs/demo_asset_jobs.py \
+     /opt/data-pipeline/src/clean_qa/mineru_dagster/jobs/demo_asset_jobs.py
+COPY src/clean_qa/mineru_dagster/jobs/__init__.py \
+     /opt/data-pipeline/src/clean_qa/mineru_dagster/jobs/__init__.py
+
+RUN python3 -m compileall -q /opt/data-pipeline/src/clean_qa/mineru_dagster

@@ -84,8 +84,20 @@ def count_pages(parsed_dir: Path) -> int | None:
 class HybridLakeActor:
     """One sequential official Hybrid client pinned to one local vLLM service."""
 
-    def __init__(self, name: str, logical_id: int, endpoint: str, cpu_ids: list[int]) -> None:
+    def __init__(self, name: str, logical_id: int | None, endpoint: str, cpu_ids: list[int]) -> None:
         self.name = name
+        self.physical_id = logical_id
+        if logical_id is None:
+            from clean_qa.k12_clean_qa_pipeline.autoscale_nojudge.device_mapping import service_device
+            from urllib.parse import urlparse
+
+            index = urlparse(endpoint).port - 30001
+            device = service_device(index)
+            logical_id = device["logical_id"]
+            self.physical_id = device["physical_id"]
+            allowed = sorted(os.sched_getaffinity(0))
+            split = max(1, len(allowed) // 2)
+            cpu_ids = allowed[:split] if index == 0 else (allowed[split:] or allowed)
         self.logical_id = logical_id
         self.endpoint = endpoint
         self.cpu_ids = cpu_ids
@@ -106,6 +118,7 @@ class HybridLakeActor:
             "service": self.name,
             "endpoint": self.endpoint,
             "logical_id": self.logical_id,
+            "physical_id": self.physical_id,
             "node_id": ray.get_runtime_context().get_node_id(),
             "health_seconds": round(time.time() - started, 3),
         }

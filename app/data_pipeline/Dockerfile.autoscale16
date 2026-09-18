@@ -1,0 +1,18 @@
+ARG BASE_IMAGE=110.120.0.3:30670/container-images/platform/kcc-data-pipeline:0.5.2-asset-demos-20260915@sha256:529ec350df4a7930791aec93893ae761956238d27b367575e883c5104441a342
+FROM ${BASE_IMAGE}
+
+# Preserve the deployed Definitions and all existing jobs. Ray uploads this
+# working directory to workers; NPU images do not load models in document actors.
+COPY src/clean_qa/k12_clean_qa_pipeline/autoscale_nojudge/driver.py \
+     src/clean_qa/k12_clean_qa_pipeline/autoscale_nojudge/qwen_pool.py \
+     src/clean_qa/k12_clean_qa_pipeline/autoscale_nojudge/lifecycle.py \
+     src/clean_qa/k12_clean_qa_pipeline/autoscale_nojudge/device_mapping.py \
+     /opt/data-pipeline/src/clean_qa/k12_clean_qa_pipeline/autoscale_nojudge/
+COPY src/clean_qa/k12_clean_qa_pipeline/dagster_defs/autoscale_nojudge_job.py \
+     /opt/data-pipeline/src/clean_qa/k12_clean_qa_pipeline/dagster_defs/autoscale_nojudge_job.py
+COPY src/clean_qa/k12_clean_qa_pipeline/stage2_qa/core.py \
+     /opt/data-pipeline/src/clean_qa/k12_clean_qa_pipeline/stage2_qa/core.py
+COPY src/runtime/mineru34_hybrid_lake/hybrid_lake_ray_job.py \
+     /opt/data-pipeline/src/runtime/mineru34_hybrid_lake/hybrid_lake_ray_job.py
+RUN python3 -m compileall -q /opt/data-pipeline/src/clean_qa/k12_clean_qa_pipeline/autoscale_nojudge \
+    /opt/data-pipeline/src/clean_qa/k12_clean_qa_pipeline/dagster_defs/autoscale_nojudge_job.py

@@ -1,14 +1,33 @@
 {{- if and .Values.mineru.enabled .Values.mineru.standaloneEnabled }}
+{{- $root := . }}
+{{- $count := 1 }}
+{{- if and .Values.workerLifecycle.enabled .Values.workerLifecycle.independentWorkers }}
+{{- $count = int .Values.mineru.maxReplicas }}
+{{- end }}
+{{- range $slot := until $count }}
+{{- with $root }}
+{{- $name := include "k12-clean-qa.mineruName" . }}
+{{- $component := "mineru-worker" }}
+{{- if $slot }}
+{{- $name = printf "%s-%d" $name $slot }}
+{{- $component = printf "%s-%d" $component $slot }}
+{{- end }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "k12-clean-qa.mineruName" . }}
+  name: {{ $name }}
   namespace: {{ include "k12-clean-qa.namespace" . }}
+  {{- if not .Values.workerLifecycle.enabled }}
   annotations:
     huawei.com/Ascend910: {{ include "k12-clean-qa.ascendDeviceAnnotation" .Values.mineru.physicalDevices | quote }}
+  {{- else if .Values.workerLifecycle.independentWorkers }}
+  annotations:
+    k12.ai/independent-worker-count: {{ $count | quote }}
+  {{- end }}
   labels:
     {{- include "k12-clean-qa.labels" . | nindent 4 }}
-    app.kubernetes.io/component: mineru-worker
+    app.kubernetes.io/component: {{ $component }}
 spec:
   replicas: {{ .Values.mineru.replicas }}
   strategy:
@@ -16,17 +35,23 @@ spec:
   selector:
     matchLabels:
       {{- include "k12-clean-qa.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: mineru-worker
+      app.kubernetes.io/component: {{ $component }}
   template:
     metadata:
+      {{- if not .Values.workerLifecycle.enabled }}
       annotations:
         huawei.com/Ascend910: {{ include "k12-clean-qa.ascendDeviceAnnotation" .Values.mineru.physicalDevices | quote }}
         predicate-time: "1"
+      {{- end }}
       labels:
         {{- include "k12-clean-qa.selectorLabels" . | nindent 8 }}
-        app.kubernetes.io/component: mineru-worker
+        app.kubernetes.io/component: {{ $component }}
         k12.ai/workload: {{ include "k12-clean-qa.mineruName" . }}
     spec:
+      {{- if .Values.workerLifecycle.enabled }}
+      schedulerName: {{ .Values.workerLifecycle.schedulerName }}
+      terminationGracePeriodSeconds: 60
+      {{- end }}
       serviceAccountName: {{ include "k12-clean-qa.serviceAccountName" . }}
       {{- include "k12-clean-qa.imagePullSecrets" . | nindent 6 }}
       containers:
@@ -36,8 +61,26 @@ spec:
           command: ["/bin/bash", "-lc", "--"]
           args: ["exec /opt/k12-launcher/start_mineru.sh"]
           env:
+            {{- if .Values.workerLifecycle.enabled }}
+            - name: ASCEND_VISIBLE_DEVICES
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['huawei.com/Ascend910']
+            - name: ASSIGNED_NPU_DEVICES
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['huawei.com/Ascend910']
+            - name: ASSIGNED_NPU_REAL_DEVICES
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['huawei.com/AscendReal']
+            - name: NPU_MAPPING_FILE
+              value: /tmp/npu-runtime/assigned.json
+            {{- end }}
+            {{- if not .Values.workerLifecycle.enabled }}
             - name: MINERU_PHYSICAL_DEVICES
               value: {{ join "," .Values.mineru.physicalDevices | quote }}
+            {{- end }}
             - name: RAY_ADDRESS
               value: "{{ include "k12-clean-qa.rayHeadService" . }}.{{ include "k12-clean-qa.namespace" . }}.svc.cluster.local:6379"
             {{- include "k12-clean-qa.s3Env" . | nindent 12 }}
@@ -58,6 +101,7 @@ spec:
               command: ["/bin/bash", "-lc", "{{ range $index, $server := .Values.mineru.servers }}{{ if $index }} && {{ end }}curl --noproxy '*' -fsS http://127.0.0.1:{{ $server.port }}/health{{ end }}"]
             initialDelaySeconds: 30
             periodSeconds: 10
+            timeoutSeconds: 5
           volumeMounts:
             - {name: ray-logs, mountPath: /tmp/ray}
             - {name: shared-memory, mountPath: /dev/shm}
@@ -79,4 +123,6 @@ spec:
         {{- toYaml .Values.mineru.affinity | nindent 8 }}
       tolerations:
         {{- toYaml (concat .Values.ascend.tolerations .Values.mineru.tolerations) | nindent 8 }}
+{{- end }}
+{{- end }}
 {{- end }}

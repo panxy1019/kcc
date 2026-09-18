@@ -1,4 +1,4 @@
-from dagster import job
+from dagster import job, multiprocess_executor
 
 from ..ops.asset_ops import register_asset_metadata
 from ..ops.manifest_ops import load_or_rebuild_manifest
@@ -23,6 +23,7 @@ from ..run_configs import MINERU_SMOKE_CONFIG
 @job(
     resource_defs={"s3": S3Resource(), "ray_jobs": RayJobResource()},
     config=MINERU_SMOKE_CONFIG,
+    executor_def=multiprocess_executor.configured({"max_concurrent": 2}),
 )
 def mineru_smoke_10_job():
     config = validate_run_config()

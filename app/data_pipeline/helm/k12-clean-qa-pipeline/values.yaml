@@ -139,6 +139,12 @@ models:
     subPath: ""
     mountPath: /models/Qwen3.6-35B-A3B-w8a8
 
+workerLifecycle:
+  enabled: false
+  independentWorkers: false
+  schedulerName: volcano
+  memoryReserve: 64Gi
+
 mineru:
   enabled: true
   standaloneEnabled: true
@@ -254,6 +260,7 @@ qwen:
     type: ClusterIP
   runtime:
     maxModelLen: 32768
+    guardEmbeddingCopy: false
     maxNumSeqs: 8
     maxNumBatchedTokens: 4096
     gpuMemoryUtilization: 0.85

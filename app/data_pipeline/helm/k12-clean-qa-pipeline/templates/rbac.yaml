@@ -7,6 +7,15 @@ metadata:
   labels:
     {{- include "k12-clean-qa.labels" . | nindent 4 }}
 rules:
+  {{- if .Values.workerLifecycle.enabled }}
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["k12-npu-pipeline"]
+    verbs: ["get", "update", "delete"]
+  {{- end }}
   - apiGroups: [""]
     resources: ["pods", "services", "endpoints", "configmaps"]
     verbs: ["get", "list", "watch"]
@@ -33,6 +42,19 @@ rules:
     resourceNames:
       - {{ include "k12-clean-qa.mineruName" . }}
       - {{ include "k12-clean-qa.qwenName" . }}
+      {{- if and .Values.workerLifecycle.enabled .Values.workerLifecycle.independentWorkers }}
+      {{- $root := . }}
+      {{- range $i := until (int .Values.mineru.maxReplicas) }}
+      {{- if $i }}
+      - {{ include "k12-clean-qa.mineruName" $root }}-{{ $i }}
+      {{- end }}
+      {{- end }}
+      {{- range $i := until (int .Values.qwen.maxReplicas) }}
+      {{- if $i }}
+      - {{ include "k12-clean-qa.qwenName" $root }}-{{ $i }}
+      {{- end }}
+      {{- end }}
+      {{- end }}
     verbs: ["get", "patch", "update"]
   - apiGroups: ["ray.io"]
     resources: ["rayclusters", "rayclusters/status"]
@@ -58,4 +80,28 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ include "k12-clean-qa.fullname" . }}-lifecycle
+{{- if .Values.workerLifecycle.enabled }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "k12-clean-qa.fullname" . }}-capacity-{{ include "k12-clean-qa.namespace" . }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "k12-clean-qa.fullname" . }}-capacity-{{ include "k12-clean-qa.namespace" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "k12-clean-qa.serviceAccountName" . }}
+    namespace: {{ include "k12-clean-qa.namespace" . }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "k12-clean-qa.fullname" . }}-capacity-{{ include "k12-clean-qa.namespace" . }}
+{{- end }}
 {{- end }}

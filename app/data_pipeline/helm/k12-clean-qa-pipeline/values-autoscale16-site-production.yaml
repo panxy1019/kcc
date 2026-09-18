@@ -1,0 +1,95 @@
+# Reconstructed from live k12 objects on 2026-09-18; no Secret contents.
+# Layer after values-autoscale16.yaml. See R9_SOURCE_HANDOFF_20260918.md.
+# This renders audited runtime parameters, not a zero-diff Helm migration.
+global:
+  namespaceOverride: k12
+  imagePullSecrets:
+    - name: artifact-keeper-image-pull
+serviceAccount:
+  create: false
+  name: k12-data-pipeline
+externalS3:
+  endpoint: http://minio-k12.k12-lake.svc.cluster.local:9000
+  region: us-east-1
+  credentialsSecret:
+    name: k12-pipeline-s3
+    accessKeyKey: access-key
+    secretKeyKey: secret-key
+proxy:
+  noProxy: '127.0.0.1,localhost,.svc,.svc.cluster.local,kubernetes.default.svc, minio-k12.k12-lake.svc.cluster.local'
+dagster:
+  image:
+    repository: 110.120.0.3:30670/container-images/platform/kcc-data-pipeline
+    tag: 0.5.3-autoscale16-20260918-r9@sha256:5aedca9e61299a76b0f791d68623f3e9eaa330eb9c39152ecc32efb0747077cf
+  service:
+    type: ClusterIP
+    port: 3000
+  nodeSelector:
+    kubernetes.io/arch: amd64
+    kubernetes.io/hostname: server-00
+  storage:
+    type: pvc
+    existingClaim: k12-dagster-home
+  resources:
+    requests: {cpu: '1', memory: 2Gi}
+    limits: {cpu: '1', memory: 4Gi}
+  extraEnv:
+    - name: K12_PIPELINE_PROFILE
+      value: full
+ray:
+  head:
+    image:
+      repository: 110.120.0.3:30670/container-images/platform/kcc-data-pipeline
+      tag: 0.4.0-cpu-528da6f@sha256:f37687ea197794cbeb471505f193c19adbbb5e29133b245dff6c505dc1756718
+    nodeSelector:
+      kubernetes.io/arch: amd64
+      kubernetes.io/hostname: server-00
+    resources:
+      requests: {cpu: '1', memory: 2Gi}
+      limits: {cpu: '1', memory: 2Gi}
+  cpuWorker:
+    replicas: 1
+    nodeSelector:
+      kubernetes.io/arch: amd64
+      kubernetes.io/hostname: server-00
+    rayStartParams:
+      num-cpus: '8'
+      resources: '{"CPU_DATA":1}'
+    resources:
+      requests: {cpu: '8', memory: 32Gi}
+      limits: {cpu: '8', memory: 32Gi}
+ascend:
+  nodeSelector:
+    kubernetes.io/arch: arm64
+    kubernetes.io/hostname: a3-server-00
+models:
+  qwen:
+    volumeType: hostPath
+    hostPath: /home/admin/models/Qwen3.6-35B-A3B-w8a8
+    mountPath: /models/Qwen3.6-35B-A3B-w8a8
+mineru:
+  image:
+    repository: 110.120.0.3:30670/container-images/platform/kcc-mineru-npu
+    tag: official-v0.11.0-20260715-ray248-lake-20260716@sha256:878cce76d3e954cbddec8d7870d8d7288ce1e561fc52a99cf2d5346efee026ae
+  service:
+    enabled: false
+qwen:
+  image:
+    repository: 110.120.0.3:30670/container-images/platform/kcc-qwen-vllm-ascend
+    tag: v0.21.0rc1-a3-20260713-s3@sha256:d6f9824f0460e1bc814e4eb2466c5dfd5878b821263c42bd1d17cc9b0504cc28
+  modelPath: /models/Qwen3.6-35B-A3B-w8a8
+  modelName: qwen3.6-35b-a3b
+  service:
+    enabled: false
+  runtime:
+    guardEmbeddingCopy: true
+    maxModelLen: 32768
+    maxNumSeqs: 8
+    maxNumBatchedTokens: 4096
+    gpuMemoryUtilization: 0.85
+    enableExpertParallel: true
+    enablePrefixCaching: false
+    compilationConfig: '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    additionalConfig: '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false}}'
+stage2:
+  outputPrefix: stage2/npu-smoke/stage2-v1.1.0-npu-smoke-001

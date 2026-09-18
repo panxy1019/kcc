@@ -1,0 +1,14 @@
+ops:
+  platform_audit__endpoint_snapshot:
+    config:
+      endpoints:
+        - http://127.0.0.1:3000/server_info
+        - http://k12-platform-cpu-k12-clean-qa-pipeline-k12-clean-qa-head-svc.k12.svc.cluster.local:8265/api/version
+      timeout_seconds: 5.0
+      output_bucket: k12-cleaned-corpus
+      output_prefix: stage1/platform-smoke/asset-demos/platform-audit-v1
+  platform_audit__daily_health_report:
+    config:
+      output_bucket: k12-cleaned-corpus
+      output_prefix: stage1/platform-smoke/asset-demos/platform-audit-v1
+      fail_on_unhealthy: true

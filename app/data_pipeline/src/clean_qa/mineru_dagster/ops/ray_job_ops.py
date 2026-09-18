@@ -261,7 +261,7 @@ def submit_ray_job(context, state: dict) -> dict:
             f"--output-prefix {state['output_prefix']}",
             f"--count {state['manifest_count']}",
             f"--run-dir /tmp/{ray_job_id}",
-            "--mapping-file /tmp/mineru-dual/npu-mapping.json",
+            "--mapping-file /tmp/mineru-runtime/npu-mapping.json",
             f"--batch-id {state['batch_id']}",
             f"--ray-job-id {ray_job_id}",
             f"--service-count {state['mineru_service_count']}",
@@ -286,6 +286,7 @@ def submit_ray_job(context, state: dict) -> dict:
             "MINERU_INPUT_BUCKET": state["input_bucket"],
             "MINERU_OUTPUT_BUCKET": state["output_bucket"],
         },
+        entrypoint_resources={"MINERU_DRIVER": 1},
     )
     state["ray_job_id"] = ray_job_id
     state["submission_mode"] = (

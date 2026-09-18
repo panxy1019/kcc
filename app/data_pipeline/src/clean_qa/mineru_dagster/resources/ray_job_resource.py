@@ -18,11 +18,18 @@ class RayJobResource(ConfigurableResource):
     def client(self) -> JobSubmissionClient:
         return JobSubmissionClient(self.dashboard_address)
 
-    def submit(self, job_id: str, entrypoint: str, env_vars: dict[str, str] | None = None) -> str:
+    def submit(
+        self,
+        job_id: str,
+        entrypoint: str,
+        env_vars: dict[str, str] | None = None,
+        entrypoint_resources: dict[str, float] | None = None,
+    ) -> str:
         return self.client().submit_job(
             submission_id=job_id,
             entrypoint=entrypoint,
             runtime_env={"working_dir": self.working_dir, "env_vars": env_vars or {}},
+            entrypoint_resources=entrypoint_resources or None,
         )
 
     def status(self, job_id: str) -> JobStatus:

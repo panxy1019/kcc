@@ -1,14 +1,33 @@
 {{- if and .Values.qwen.enabled .Values.qwen.standaloneEnabled }}
+{{- $root := . }}
+{{- $count := 1 }}
+{{- if and .Values.workerLifecycle.enabled .Values.workerLifecycle.independentWorkers }}
+{{- $count = int .Values.qwen.maxReplicas }}
+{{- end }}
+{{- range $slot := until $count }}
+{{- with $root }}
+{{- $name := include "k12-clean-qa.qwenName" . }}
+{{- $component := "qwen-worker" }}
+{{- if $slot }}
+{{- $name = printf "%s-%d" $name $slot }}
+{{- $component = printf "%s-%d" $component $slot }}
+{{- end }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "k12-clean-qa.qwenName" . }}
+  name: {{ $name }}
   namespace: {{ include "k12-clean-qa.namespace" . }}
+  {{- if not .Values.workerLifecycle.enabled }}
   annotations:
     huawei.com/Ascend910: {{ include "k12-clean-qa.ascendDeviceAnnotation" .Values.qwen.physicalDevices | quote }}
+  {{- else if .Values.workerLifecycle.independentWorkers }}
+  annotations:
+    k12.ai/independent-worker-count: {{ $count | quote }}
+  {{- end }}
   labels:
     {{- include "k12-clean-qa.labels" . | nindent 4 }}
-    app.kubernetes.io/component: qwen-worker
+    app.kubernetes.io/component: {{ $component }}
 spec:
   replicas: {{ .Values.qwen.replicas }}
   strategy:
@@ -16,17 +35,23 @@ spec:
   selector:
     matchLabels:
       {{- include "k12-clean-qa.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: qwen-worker
+      app.kubernetes.io/component: {{ $component }}
   template:
     metadata:
+      {{- if not .Values.workerLifecycle.enabled }}
       annotations:
         huawei.com/Ascend910: {{ include "k12-clean-qa.ascendDeviceAnnotation" .Values.qwen.physicalDevices | quote }}
         predicate-time: "1"
+      {{- end }}
       labels:
         {{- include "k12-clean-qa.selectorLabels" . | nindent 8 }}
-        app.kubernetes.io/component: qwen-worker
+        app.kubernetes.io/component: {{ $component }}
         k12.ai/workload: {{ include "k12-clean-qa.qwenName" . }}
     spec:
+      {{- if .Values.workerLifecycle.enabled }}
+      schedulerName: {{ .Values.workerLifecycle.schedulerName }}
+      terminationGracePeriodSeconds: 60
+      {{- end }}
       serviceAccountName: {{ include "k12-clean-qa.serviceAccountName" . }}
       {{- include "k12-clean-qa.imagePullSecrets" . | nindent 6 }}
       containers:
@@ -36,8 +61,24 @@ spec:
           command: ["/bin/bash", "-lc", "--"]
           args: ["exec /opt/k12-launcher/start_qwen.sh"]
           env:
+            {{- if .Values.workerLifecycle.enabled }}
+            - name: ASCEND_VISIBLE_DEVICES
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['huawei.com/Ascend910']
+            - name: ASSIGNED_NPU_DEVICES
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['huawei.com/Ascend910']
+            - name: ASSIGNED_NPU_REAL_DEVICES
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['huawei.com/AscendReal']
+            {{- end }}
+            {{- if not .Values.workerLifecycle.enabled }}
             - name: QWEN_ENDPOINT_SPECS
               value: {{ include "k12-clean-qa.endpointSpecs" .Values.qwen.endpoints | quote }}
+            {{- end }}
             {{- include "k12-clean-qa.proxyEnv" . | nindent 12 }}
           resources:
             requests:
@@ -52,9 +93,10 @@ spec:
             {{- toYaml .Values.ascend.securityContext | nindent 12 }}
           readinessProbe:
             exec:
-              command: ["/bin/bash", "-lc", "{{ range $index, $endpoint := .Values.qwen.endpoints }}{{ if $index }} && {{ end }}curl --noproxy '*' -fsS http://127.0.0.1:{{ $endpoint.port }}/health{{ end }}"]
+              command: ["/bin/sh", "-c", "{{ range $index, $endpoint := .Values.qwen.endpoints }}{{ if $index }} && {{ end }}curl --noproxy '*' --connect-timeout 1 --max-time 2 -fsS http://127.0.0.1:{{ $endpoint.port }}/health{{ end }}"]
             initialDelaySeconds: 60
             periodSeconds: 10
+            timeoutSeconds: {{ add 1 (mul 2 (len .Values.qwen.endpoints)) }}
           volumeMounts:
             - name: model-weights
               mountPath: {{ .Values.models.qwen.mountPath }}
@@ -64,16 +106,28 @@ spec:
               readOnly: true
             - {name: shared-memory, mountPath: /dev/shm}
             - {name: qwen-launcher, mountPath: /opt/k12-launcher, readOnly: true}
+            {{- if .Values.workerLifecycle.enabled }}
+            - {name: npu-runtime, mountPath: /tmp/npu-runtime}
+            {{- end }}
             {{- include "k12-clean-qa.ascendVolumeMounts" . | nindent 12 }}
         - name: ray-bridge
+          {{- if .Values.workerLifecycle.enabled }}
+          image: "{{ .Values.mineru.image.repository }}:{{ .Values.mineru.image.tag }}"
+          imagePullPolicy: {{ .Values.mineru.image.pullPolicy }}
+          {{- else }}
           image: "{{ .Values.ray.head.image.repository }}:{{ .Values.ray.head.image.tag }}"
           imagePullPolicy: {{ .Values.ray.head.image.pullPolicy }}
+          {{- end }}
           command: ["/bin/bash", "-lc", "--"]
           args:
             - >-
               {{ range .Values.qwen.endpoints }}until curl --noproxy '*' -fsS http://127.0.0.1:{{ .port }}/health; do sleep 5; done;
               {{ end }}exec ray start --address={{ include "k12-clean-qa.rayHeadService" . }}.{{ include "k12-clean-qa.namespace" . }}.svc.cluster.local:6379 --block --num-cpus={{ .Values.qwen.resources.rayBridge.requests.cpu }} --resources='{"QWEN36_A3B_API":{{ len .Values.qwen.endpoints }},"qa_vllm_npu":{{ len .Values.qwen.endpoints }}}'
           env:
+            {{- if .Values.workerLifecycle.enabled }}
+            - name: NPU_MAPPING_FILE
+              value: /tmp/npu-runtime/assigned.json
+            {{- end }}
             {{- include "k12-clean-qa.s3Env" . | nindent 12 }}
             {{- include "k12-clean-qa.proxyEnv" . | nindent 12 }}
           resources:
@@ -81,7 +135,14 @@ spec:
           volumeMounts:
             - {name: ray-logs, mountPath: /tmp/ray}
             - {name: shared-memory, mountPath: /dev/shm}
+            {{- if .Values.workerLifecycle.enabled }}
+            - {name: npu-runtime, mountPath: /tmp/npu-runtime}
+            {{- end }}
       volumes:
+        {{- if .Values.workerLifecycle.enabled }}
+        - name: npu-runtime
+          emptyDir: {}
+        {{- end }}
         - name: ray-logs
           emptyDir: {}
         - name: shared-memory
@@ -99,4 +160,6 @@ spec:
         {{- toYaml .Values.qwen.affinity | nindent 8 }}
       tolerations:
         {{- toYaml (concat .Values.ascend.tolerations .Values.qwen.tolerations) | nindent 8 }}
+{{- end }}
+{{- end }}
 {{- end }}
