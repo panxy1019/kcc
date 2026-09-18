@@ -4,6 +4,12 @@ from datetime import datetime, timezone
 
 from dagster import In, Out, op
 
+from clean_qa.k12_clean_qa_pipeline.common.contracts import (
+    normalized_object_prefix,
+    validated_bucket_name,
+    validated_run_id,
+)
+
 from ..resources.s3_resource import S3Resource
 
 
@@ -21,10 +27,22 @@ REGISTRATION_SCHEMA = {
 @op(config_schema=REGISTRATION_SCHEMA, out=Out(dict))
 def validate_registration_config(context) -> dict:
     config = dict(context.op_config)
-    config["output_prefix"] = config["output_prefix"].strip("/")
-    config["input_prefix"] = config["input_prefix"].strip("/")
-    if not config["batch_id"] or not config["output_prefix"]:
-        raise ValueError("batch_id and output_prefix are required")
+    config["batch_id"] = validated_run_id(config["batch_id"])
+    config["ray_job_id"] = validated_run_id(config["ray_job_id"], "ray_job_id")
+    config["input_bucket"] = validated_bucket_name(
+        config["input_bucket"], "input_bucket"
+    )
+    config["output_bucket"] = validated_bucket_name(
+        config["output_bucket"], "output_bucket"
+    )
+    config["input_prefix"] = normalized_object_prefix(
+        config["input_prefix"], "input_prefix"
+    )
+    config["output_prefix"] = normalized_object_prefix(
+        config["output_prefix"], "output_prefix"
+    )
+    if config["sample_size"] < 1:
+        raise ValueError("sample_size must be positive")
     context.log.info(
         "Registering %s from s3://%s/%s",
         config["batch_id"],

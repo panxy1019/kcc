@@ -9,6 +9,12 @@ import daft
 from dagster import DynamicOut, DynamicOutput, Field, In, Out, op
 from ray.job_submission import JobStatus
 
+from clean_qa.k12_clean_qa_pipeline.common.contracts import (
+    normalized_object_prefix,
+    validated_bucket_name,
+    validated_run_id,
+)
+
 from ..resources.ray_job_resource import RayJobResource
 from ..resources.s3_resource import S3Resource
 
@@ -94,6 +100,19 @@ def count_ray_events(logs: str) -> dict[str, int]:
 @op(config_schema=RUN_SCHEMA, out=Out(dict))
 def validate_run_config(context) -> dict:
     state = dict(context.op_config)
+    state["batch_id"] = validated_run_id(state["batch_id"])
+    state["input_bucket"] = validated_bucket_name(
+        state["input_bucket"], "input_bucket"
+    )
+    state["output_bucket"] = validated_bucket_name(
+        state["output_bucket"], "output_bucket"
+    )
+    state["input_prefix"] = normalized_object_prefix(
+        state["input_prefix"], "input_prefix"
+    )
+    state["output_prefix"] = normalized_object_prefix(
+        state["output_prefix"], "output_prefix"
+    )
     if state["mode"] not in {"count", "all"}:
         raise ValueError("mode must be count or all")
     if state["mode"] == "count" and state["count"] < 1:
@@ -123,8 +142,6 @@ def validate_run_config(context) -> dict:
         raise ValueError("inference_slots above 8 is intentionally blocked")
     if state["document_inflight_per_service"] > 10:
         raise ValueError("document_inflight_per_service above 10 is intentionally blocked")
-    state["output_prefix"] = state["output_prefix"].strip("/")
-    state["input_prefix"] = state["input_prefix"].strip("/")
     return state
 
 
@@ -445,8 +462,10 @@ def join_document_progress(context, state: dict, documents: list[dict]) -> dict:
 )
 def load_submission_state(context) -> dict:
     s3: S3Resource = context.resources.s3
-    batch_id = context.op_config["batch_id"]
-    output_bucket = context.op_config["output_bucket"]
+    batch_id = validated_run_id(context.op_config["batch_id"])
+    output_bucket = validated_bucket_name(
+        context.op_config["output_bucket"], "output_bucket"
+    )
     state = s3.read_json(
         output_bucket,
         f"_control/dagster/submissions/{batch_id}.json",
